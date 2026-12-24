@@ -343,16 +343,6 @@ static void * reliable_sequence_buffer_insert( struct reliable_sequence_buffer_t
     return sequence_buffer->entry_data + index * sequence_buffer->entry_stride;
 }
 
-static void reliable_sequence_buffer_advance( struct reliable_sequence_buffer_t * sequence_buffer, uint16_t sequence )
-{
-    reliable_assert( sequence_buffer );
-    if ( reliable_sequence_greater_than( sequence + 1, sequence_buffer->sequence ) )
-    {
-        reliable_sequence_buffer_remove_entries( sequence_buffer, sequence_buffer->sequence, sequence, NULL );
-        sequence_buffer->sequence = sequence + 1;
-    }
-}
-
 static void * reliable_sequence_buffer_insert_with_cleanup( struct reliable_sequence_buffer_t * sequence_buffer, 
                                                      uint16_t sequence, 
                                                      void (*cleanup_function)(void*,void*,void(*free_function)(void*,void*)) )
@@ -1497,6 +1487,14 @@ void reliable_endpoint_receive_packet( struct reliable_endpoint_t * endpoint, ui
             return;
         }
 
+        if ( !reliable_sequence_buffer_test_insert( endpoint->received_packets, sequence ) )
+        {
+            reliable_printf( RELIABLE_LOG_LEVEL_DEBUG, "[%s] ignoring invalid fragment. fragment %d of packet %d is stale\n",
+                endpoint->config.name, fragment_id, sequence );
+            endpoint->counters[RELIABLE_ENDPOINT_COUNTER_NUM_FRAGMENTS_INVALID]++;
+            return;
+        }
+
         struct reliable_fragment_reassembly_data_t * reassembly_data = (struct reliable_fragment_reassembly_data_t*)
             reliable_sequence_buffer_find( endpoint->fragment_reassembly, sequence );
 
@@ -1512,7 +1510,7 @@ void reliable_endpoint_receive_packet( struct reliable_endpoint_t * endpoint, ui
                 return;
             }
 
-            reliable_sequence_buffer_advance( endpoint->received_packets, sequence );
+            // the received window moves when the reassembled packet is accepted, not here
 
             size_t packet_buffer_size = (size_t) RELIABLE_MAX_PACKET_HEADER_BYTES + (size_t) num_fragments * (size_t) endpoint->config.fragment_size + 8;
 
@@ -2190,7 +2188,6 @@ enum
 {
     TEST_SEQUENCE_WINDOW_TEST_INSERT,
     TEST_SEQUENCE_WINDOW_INSERT,
-    TEST_SEQUENCE_WINDOW_ADVANCE,
     TEST_SEQUENCE_WINDOW_INSERT_WITH_CLEANUP,
     TEST_SEQUENCE_WINDOW_ADVANCE_WITH_CLEANUP,
     TEST_SEQUENCE_WINDOW_REMOVE_WITH_CLEANUP
@@ -2428,13 +2425,6 @@ static void test_sequence_window_walk( int requested_num_entries, RELIABLE_CONST
             }
             break;
 
-            case TEST_SEQUENCE_WINDOW_ADVANCE:
-            {
-                test_sequence_window_model_advance( &model, sequence, 0 );
-                reliable_sequence_buffer_advance( sequence_buffer, sequence );
-            }
-            break;
-
             case TEST_SEQUENCE_WINDOW_ADVANCE_WITH_CLEANUP:
             {
                 test_sequence_window_model_advance( &model, sequence, 1 );
@@ -2464,7 +2454,7 @@ static void test_sequence_window_walk( int requested_num_entries, RELIABLE_CONST
     reliable_sequence_buffer_destroy( sequence_buffer );
 }
 
-// insert, test_insert and advance. the walk climbs to the top of the sequence space in jumps,
+// insert and test_insert. the walk climbs to the top of the sequence space in jumps,
 // then crosses 65535 -> 0 with out of order inserts and the head - 4 / head - 5 boundary each side
 
 static RELIABLE_CONST struct test_sequence_window_step_t test_sequence_window_insert_steps[] =
@@ -2472,10 +2462,10 @@ static RELIABLE_CONST struct test_sequence_window_step_t test_sequence_window_in
     { TEST_SEQUENCE_WINDOW_TEST_INSERT, 65532, 1, 0     },      // head - 4 is accepted
     { TEST_SEQUENCE_WINDOW_TEST_INSERT, 65531, 0, 0     },      // head - 5 is stale
     { TEST_SEQUENCE_WINDOW_INSERT,      65531, 0, 0     },
-    { TEST_SEQUENCE_WINDOW_ADVANCE,     16384, 0, 16385 },
-    { TEST_SEQUENCE_WINDOW_ADVANCE,     32768, 0, 32769 },
-    { TEST_SEQUENCE_WINDOW_ADVANCE,     49152, 0, 49153 },
-    { TEST_SEQUENCE_WINDOW_ADVANCE,     65527, 0, 65528 },
+    { TEST_SEQUENCE_WINDOW_INSERT,      16384, 1, 16385 },
+    { TEST_SEQUENCE_WINDOW_INSERT,      32768, 1, 32769 },
+    { TEST_SEQUENCE_WINDOW_INSERT,      49152, 1, 49153 },
+    { TEST_SEQUENCE_WINDOW_INSERT,      65527, 1, 65528 },
     { TEST_SEQUENCE_WINDOW_INSERT,      65530, 1, 65531 },
     { TEST_SEQUENCE_WINDOW_INSERT,      65528, 1, 65531 },      // out of order
     { TEST_SEQUENCE_WINDOW_INSERT,      65527, 1, 65531 },      // head - 4
@@ -2489,9 +2479,7 @@ static RELIABLE_CONST struct test_sequence_window_step_t test_sequence_window_in
     { TEST_SEQUENCE_WINDOW_TEST_INSERT, 65532, 0, 1     },      // head - 5, behind the wrap
     { TEST_SEQUENCE_WINDOW_INSERT,      65532, 0, 1     },
     { TEST_SEQUENCE_WINDOW_INSERT,      2,     1, 3     },      // evicts 65533 and 65534
-    { TEST_SEQUENCE_WINDOW_ADVANCE,     1,     0, 3     },      // behind the head: no change
-    { TEST_SEQUENCE_WINDOW_ADVANCE,     2,     0, 3     },      // head - 1: no change
-    { TEST_SEQUENCE_WINDOW_ADVANCE,     4,     0, 5     },      // evicts 65535 and 0
+    { TEST_SEQUENCE_WINDOW_INSERT,      4,     1, 5     },      // evicts 65535 and 0
     { TEST_SEQUENCE_WINDOW_INSERT,      1,     1, 5     },      // head - 4
     { TEST_SEQUENCE_WINDOW_INSERT,      3,     1, 5     },
     { TEST_SEQUENCE_WINDOW_INSERT,      6,     1, 7     },      // evicts 1 and 2
@@ -2499,10 +2487,10 @@ static RELIABLE_CONST struct test_sequence_window_step_t test_sequence_window_in
     { TEST_SEQUENCE_WINDOW_INSERT,      8,     1, 11    },
     { TEST_SEQUENCE_WINDOW_INSERT,      15,    1, 16    },      // jump of 4 past the head clears the window
     { TEST_SEQUENCE_WINDOW_INSERT,      12,    1, 16    },      // head - 4
-    { TEST_SEQUENCE_WINDOW_ADVANCE,     16000, 0, 16001 },
-    { TEST_SEQUENCE_WINDOW_ADVANCE,     32000, 0, 32001 },
-    { TEST_SEQUENCE_WINDOW_ADVANCE,     48000, 0, 48001 },
-    { TEST_SEQUENCE_WINDOW_ADVANCE,     65530, 0, 65531 },
+    { TEST_SEQUENCE_WINDOW_INSERT,      16000, 1, 16001 },
+    { TEST_SEQUENCE_WINDOW_INSERT,      32000, 1, 32001 },
+    { TEST_SEQUENCE_WINDOW_INSERT,      48000, 1, 48001 },
+    { TEST_SEQUENCE_WINDOW_INSERT,      65530, 1, 65531 },
     { TEST_SEQUENCE_WINDOW_INSERT,      65529, 1, 65531 },
     { TEST_SEQUENCE_WINDOW_INSERT,      3,     1, 4     },      // jump of 8 across the wrap clears the window
     { TEST_SEQUENCE_WINDOW_INSERT,      0,     1, 4     },      // head - 4
@@ -5404,7 +5392,7 @@ static void test_wire_event_log_levels()
 
     test_log_level_case( &test_log_level_inject_oversized_packet, 0, oversized_expected );
     test_log_level_case( &test_log_level_inject_rejected_packet, 1, "process packet failed" );
-    test_log_level_case( &test_log_level_inject_stale_fragment, 0, "could not insert in reassembly buffer (stale)" );
+    test_log_level_case( &test_log_level_inject_stale_fragment, 0, "fragment 0 of packet 0 is stale" );
     test_log_level_case( &test_log_level_inject_fragment_count_mismatch, 0, "fragment count mismatch" );
     test_log_level_case( &test_log_level_inject_duplicate_fragment, 0, "fragment already received" );
 }
